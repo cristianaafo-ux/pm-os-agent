@@ -24,7 +24,7 @@ def review(client, model: str, proposed_output: str, source_data: str) -> dict:
     """Return {"verdict": "pass"|"fail", "reasons": [...]} for a proposed output."""
     resp = client.messages.create(
         model=model,
-        max_tokens=512,
+        max_tokens=4096,  # headroom: a thinking block can truncate the JSON verdict
         system=CRITIC_SYSTEM,
         messages=[{
             "role": "user",
