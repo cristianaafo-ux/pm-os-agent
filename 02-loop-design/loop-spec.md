@@ -20,9 +20,15 @@
 **Alternatives:**
 - Cron only is limited to the scheduled time.
 - Hook only reduces the agent's autonomy and does not provide a daily review to start the day.
-- Heartbeat and goal: reasons for ruling these out still to be discussed.
+- Heartbeat is not needed because Cortex does not need to check continuously. A working-day review provides proactive coverage, while the hook handles requests between scheduled runs.
+- Goal is not the primary loop type because I want Cortex to start at a scheduled time or when requested, rather than continuously pursue an open-ended goal. Each run still needs a clear outcome and stop conditions.
 
-**Idempotency:** Do not create duplicate work when the project state has not changed. Track message IDs and last-seen activity per project. The rationale for this selected method is still to be discussed.
+**Idempotency (planned design):**
+- For the hook, track message IDs to prevent repeated delivery of the same request from creating duplicate work. A new request can still run even when the project data is unchanged.
+- For the daily cron, compare the relevant project state, backlog, and activity with the inputs used for the last completed review of that project. If nothing has changed, record "no changes" rather than create another identical draft.
+- Only mark a request or review as completed after it succeeds, so a failed attempt does not prevent a valid retry.
+
+**Why this method:** Message IDs identify repeated requests, while comparing the relevant review inputs detects changes that last-seen activity alone could miss. This keeps the daily review proactive without repeating completed work.
 
 ## 2. Goal / definition of done
 
