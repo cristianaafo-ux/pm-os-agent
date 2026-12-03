@@ -9,13 +9,35 @@
 
 ## 1. Trigger & loop type
 
-**Chosen type:** _heartbeat · cron · hook · goal_
+**Chosen type:** Cron + hook.
 
-_Why this type? (e.g. a Monday-morning cron that assembles the weekly update, plus a hook on a new PRD to propose stories.)_
+**Schedule:** Every working day, with the exact time still to be decided. The hook handles on-demand requests during the working day.
+
+**Purpose:** Review project state and backlog, flag risks, and suggest improvements.
+
+**Why this pairing:** I need faster answers when there is a need during my work, as well as a daily review to start the day.
+
+**Alternatives:**
+- Cron only is limited to the scheduled time.
+- Hook only reduces the agent's autonomy and does not provide a daily review to start the day.
+- Heartbeat and goal: reasons for ruling these out still to be discussed.
+
+**Idempotency:** Do not create duplicate work when the project state has not changed. Track message IDs and last-seen activity per project. The rationale for this selected method is still to be discussed.
 
 ## 2. Goal / definition of done
 
-_What outcome is this loop responsible for? For a goal loop, what validation says "done"? (e.g. a status update grounded in real activity, queued for review, nothing posted.)_
+**Draft proposed success criteria (to refine in Step 2):**
+
+1. Retrieve the latest project information.
+2. Identify risks and new backlog tasks.
+3. Suggest improvements.
+4. Draft a project update.
+5. Check the draft against project data and team norms.
+6. Highlight anything requiring human attention.
+
+**Human control:** I retain approval over changes, escalation, and publication.
+
+The final definition of done and detectable stop conditions are still to be agreed.
 
 ## 3. Stop conditions
 
