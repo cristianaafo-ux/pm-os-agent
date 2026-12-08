@@ -49,6 +49,9 @@ MAX_ITERATIONS = int(os.environ.get("CORTEX_MAX_ITERATIONS", "8"))
 MAX_REVISIONS = int(os.environ.get("CORTEX_MAX_REVISIONS", "2"))
 COST_CAP_USD = float(os.environ.get("CORTEX_COST_CAP_USD", "0.50"))
 MAX_QUEUE_ITEMS = int(os.environ.get("CORTEX_MAX_QUEUE_ITEMS", "10"))
+# Stuck conditions from the Loop Spec (02-loop-design/loop-spec.md, section 3).
+MAX_DATA_FAILURES = int(os.environ.get("CORTEX_MAX_DATA_FAILURES", "3"))
+MAX_NO_PROGRESS = int(os.environ.get("CORTEX_MAX_NO_PROGRESS", "2"))
 # Rough $ per 1M tokens for your chosen model, set to match its pricing.
 PRICE_IN = float(os.environ.get("CORTEX_PRICE_IN_PER_M", "0.10"))
 PRICE_OUT = float(os.environ.get("CORTEX_PRICE_OUT_PER_M", "0.50"))
@@ -183,6 +186,15 @@ def run(which: str = "happy") -> None:
     source_log: list[str] = [task["body"]]
     revisions = 0
     last_draft = ""
+    staged_stories: list[str] = []  # held until the validator passes the draft
+    data_failures = 0
+    prev_signatures: set[str] = set()
+    stalled_steps = 0
+
+    def stop_stuck(reason: str) -> None:
+        banner(f"STUCK, {reason}. Stopping, logging, and escalating to a human.")
+        emit_deliverable(which, last_draft, accepted=False,
+                         reason=reason, cost=bounds.cost)
 
     for step in range(1, MAX_ITERATIONS + 1):
         if bounds.over_cap():
@@ -204,10 +216,22 @@ def run(which: str = "happy") -> None:
                 "content": [block.model_dump(exclude_none=True) for block in resp.content],
             })
             tool_results = []
+            signatures: set[str] = set()
             for call in tool_calls:
                 fn = call.name
                 args = call.input
+                signatures.add(f"{fn}:{json.dumps(args, sort_keys=True)}")
                 result = tools.TOOLS[fn](**args)
+                if fn == "propose_stories":
+                    if result.get("status") == "queued_for_approval":
+                        # Stage, don't queue: stories are released only after the
+                        # validator passes, so a bad story is never already queued.
+                        staged_stories = list(result["stories"])
+                        result = {**result, "status": "staged_pending_validation",
+                                  "note": "released to the approval queue only if the "
+                                          "validator passes the draft; discarded otherwise."}
+                elif "error" in result:
+                    data_failures += 1
                 source_log.append(f"{fn}({args}) -> {json.dumps(result)}")
                 print(f"\n[step {step}] TOOL {fn}({args})")
                 print(f"          -> {json.dumps(result)[:300]}")
@@ -216,6 +240,17 @@ def run(which: str = "happy") -> None:
                     "tool_use_id": call.id,
                     "content": json.dumps(result),
                 })
+
+            # Stuck: repeated data failures, or identical tool calls with no new info.
+            if data_failures >= MAX_DATA_FAILURES:
+                stop_stuck(f"data could not be retrieved after {data_failures} failed attempts")
+                return
+            stalled_steps = stalled_steps + 1 if signatures == prev_signatures else 1
+            prev_signatures = signatures
+            if stalled_steps >= MAX_NO_PROGRESS:
+                stop_stuck(f"no progress across {stalled_steps} consecutive iterations")
+                return
+
             messages.append({"role": "user", "content": tool_results})
             continue
 
@@ -233,12 +268,26 @@ def run(which: str = "happy") -> None:
         print(json.dumps({k: v for k, v in verdict.items() if k != "_usage"}, indent=2))
 
         if verdict["verdict"] == "pass":
-            banner(f"HITL CHECKPOINT, status update + any proposed stories queued for "
-                   f"your review. Nothing posted, no commitments made. "
-                   f"Run cost ≈ ${bounds.cost:.4f}")
+            escalated = any(line.strip(" *").startswith("ESCALATE:")
+                            for line in proposed.splitlines())
+            if escalated:
+                banner(f"ESCALATED TO HUMAN, Cortex stopped and handed over. Nothing "
+                       f"posted, no stories queued. Run cost ≈ ${bounds.cost:.4f}")
+                emit_deliverable(which, proposed, accepted=False,
+                                 reason="Cortex escalated to a human", cost=bounds.cost)
+                return
+            banner(f"HITL CHECKPOINT, status update + {len(staged_stories)} validated "
+                   f"stories queued for your review. Nothing posted, no commitments "
+                   f"made. Run cost ≈ ${bounds.cost:.4f}")
+            for story in staged_stories:
+                print(f"  queued for approval: {story}")
             emit_deliverable(which, proposed, accepted=True,
                              reason="validator passed", cost=bounds.cost)
             return
+
+        if staged_stories:
+            print(f"\n-> {len(staged_stories)} staged stories discarded (never queued).")
+            staged_stories = []
 
         if revisions >= MAX_REVISIONS:
             reason = f"validator rejected {MAX_REVISIONS}x (revision cap)"
@@ -256,7 +305,9 @@ def run(which: str = "happy") -> None:
         })
         messages.append({"role": "user", "content":
                          "A validator rejected that for these reasons: "
-                         f"{verdict['reasons']}. Fix it or escalate."})
+                         f"{verdict['reasons']}. Any stories you proposed were discarded "
+                         "and NOT queued; call propose_stories again with a corrected "
+                         "list if still needed. Fix it or escalate."})
 
     banner(f"MAX ITERATIONS ({MAX_ITERATIONS}) reached without finishing. "
            f"Escalating. Run cost ≈ ${bounds.cost:.4f}")
