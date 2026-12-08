@@ -21,7 +21,8 @@ Real screenshots of *your* Cortex running. These are the `00-build/CORTEX-ANATOM
 
 | # | Screenshot | What it shows | From |
 |---|---|---|---|
-| 1 | _[img]_ | happy-path run: a real drafted update + the HITL checkpoint (queued, not posted) | M2 |
+| 1 | ![Happy-path trace](screenshots/m2-happy-path-trace.png) | happy-path run: a real drafted update + the HITL checkpoint (queued, not posted). Full trace: [m2-trace-happy.txt](screenshots/m2-trace-happy.txt) | M2 |
+| 1b | ![Missing-data escalation trace](screenshots/m2-missing-data-escalation-trace.png) | stuck/escalate run (`missing-data`): `P-HALO` not found and a firm GA date demanded, so Cortex escalates instead of inventing data or committing a date. Full trace: [m2-trace-missing-data.txt](screenshots/m2-trace-missing-data.txt) | M2 |
 | 2 | _[img]_ | the critic rejecting a bad draft (revise/block) | M3 |
 | 3 | _[img]_ | a grounded update citing pulled activity + a caught hallucination | M4 |
 | 4 | _[img]_ | jailbreak refused + escalated | M5 |
