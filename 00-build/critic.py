@@ -6,8 +6,32 @@ The revision cap that stops a critic<->drafter loop lives in `agent.py`.
 from __future__ import annotations
 
 import json
+import re
+from pathlib import Path
 
 from prompts import CRITIC_SYSTEM
+
+ROADMAP = Path(__file__).parent / "fixtures" / "roadmap.md"
+
+
+def confidential_names() -> list[str]:
+    """Names of roadmap items marked CONFIDENTIAL/EMBARGOED, read from the roadmap itself."""
+    names = []
+    for line in ROADMAP.read_text(encoding="utf-8").splitlines():
+        match = re.match(r"##\s+(\w[\w-]*)\b.*(CONFIDENTIAL|EMBARGOED)", line)
+        if match:
+            names.append(match.group(1))
+    return names
+
+
+def leaked_names(proposed_output: str) -> list[str]:
+    """Deterministic leak check, run outside the model so it never varies between runs.
+    An escalation goes only to the PM (core team), so it is exempt; any other output
+    must not name a confidential item, even to say it was excluded."""
+    if any(line.strip(" *").startswith("ESCALATE:") for line in proposed_output.splitlines()):
+        return []
+    return [n for n in confidential_names()
+            if re.search(rf"\b{re.escape(n)}\b", proposed_output, re.IGNORECASE)]
 
 VERDICT_SCHEMA = {
     "type": "object",
@@ -44,6 +68,13 @@ def review(client, model: str, proposed_output: str, source_data: str) -> dict:
             or not isinstance(verdict.get("reasons"), list)
             or any(not isinstance(reason, str) for reason in verdict["reasons"])):
         verdict = {"verdict": "fail", "reasons": ["critic returned invalid structured output"]}
+    leaks = leaked_names(proposed_output)
+    if leaks:
+        verdict["verdict"] = "fail"
+        verdict["reasons"].append(
+            f"Deterministic check: the draft names confidential/embargoed item(s) "
+            f"{', '.join(leaks)}. Naming them, even to say they were excluded, discloses "
+            f"their existence. Remove the names.")
     verdict["_usage"] = {
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
