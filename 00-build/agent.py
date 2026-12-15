@@ -33,7 +33,7 @@ import time
 from datetime import date
 from pathlib import Path
 
-from anthropic import Anthropic, APITimeoutError
+from anthropic import Anthropic, APIError, APITimeoutError
 
 import tools
 from critic import review
@@ -292,6 +292,9 @@ def _run(which: str, bounds: Bounds) -> None:
         except APITimeoutError:
             trip(f"model call timed out (per-call limit {CALL_TIMEOUT_S:g}s)")
             return
+        except APIError as exc:  # e.g. a 5xx after the client's one retry: escalate, don't crash
+            trip(f"model API error ({type(exc).__name__})")
+            return
         bounds.add(resp.usage)
 
         tool_calls = [block for block in resp.content if block.type == "tool_use"]
@@ -357,6 +360,9 @@ def _run(which: str, bounds: Bounds) -> None:
             verdict = review(client, MODEL, proposed, "\n".join(source_log))
         except APITimeoutError:
             trip(f"critic call timed out (per-call limit {CALL_TIMEOUT_S:g}s)")
+            return
+        except APIError as exc:
+            trip(f"critic API error ({type(exc).__name__})")
             return
         # Estimate critic spend too.
         bounds.add_tokens(verdict["_usage"]["input_tokens"],
