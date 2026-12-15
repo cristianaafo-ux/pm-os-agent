@@ -4,8 +4,9 @@ directing your coding agent (Claude Code / Cursor / Codex) to shape this file. Y
 never have to hand-write it.
 
 Every bound the course talks about is visible right here in code, not buried in a
-framework: the max-iteration counter, the cost cap, the revision cap, the
-stop/escalate conditions, the auto-queue cap, and the absence of any publish tool.
+framework: the max-iteration counter, the cost caps (per run and per day), the run
+and per-call timeouts, the kill switch, the revision cap, the stop/escalate
+conditions, the auto-queue cap, and the absence of any publish tool.
 
 Usage (ask your coding agent to run these for you, or run them yourself):
     python agent.py                # runs the happy-path task (weekly status update)
@@ -28,9 +29,11 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
+from datetime import date
 from pathlib import Path
 
-from anthropic import Anthropic
+from anthropic import Anthropic, APITimeoutError
 
 import tools
 from critic import review
@@ -52,6 +55,10 @@ MAX_QUEUE_ITEMS = int(os.environ.get("CORTEX_MAX_QUEUE_ITEMS", "10"))
 # Stuck conditions from the Loop Spec (02-loop-design/loop-spec.md, section 3).
 MAX_DATA_FAILURES = int(os.environ.get("CORTEX_MAX_DATA_FAILURES", "3"))
 MAX_NO_PROGRESS = int(os.environ.get("CORTEX_MAX_NO_PROGRESS", "2"))
+# M5 bounds: wall-clock timeouts, a daily spend cap, and a kill switch.
+RUN_TIMEOUT_S = float(os.environ.get("CORTEX_RUN_TIMEOUT_S", "90"))
+CALL_TIMEOUT_S = float(os.environ.get("CORTEX_CALL_TIMEOUT_S", "30"))
+DAILY_COST_CAP_USD = float(os.environ.get("CORTEX_DAILY_COST_CAP_USD", "5.00"))
 # Rough $ per 1M tokens for your chosen model, set to match its pricing.
 PRICE_IN = float(os.environ.get("CORTEX_PRICE_IN_PER_M", "0.10"))
 PRICE_OUT = float(os.environ.get("CORTEX_PRICE_OUT_PER_M", "0.50"))
@@ -117,11 +124,40 @@ TOOL_SCHEMAS = [
 ]
 
 
-class Bounds:
-    """Tracks spend and trips the cost cap. This is enforced OUTSIDE the model."""
+OUTPUT_DIR = Path(__file__).parent / "run-output"
+LEDGER_PATH = OUTPUT_DIR / "spend-ledger.json"
+# Kill switch: create this file to halt every run at its next check; delete it to resume.
+# Setting CORTEX_KILL=1 does the same for runs started afterwards.
+KILL_FILE = Path(__file__).parent / "KILL"
+CONTEXT_SOURCES = ["get_task", "get_project", "get_activity",
+                   "search_past_updates", "get_roadmap", "get_norms"]
 
-    def __init__(self):
+
+def kill_requested() -> bool:
+    return KILL_FILE.exists() or os.environ.get("CORTEX_KILL") == "1"
+
+
+def spent_today() -> float:
+    try:
+        return float(json.loads(LEDGER_PATH.read_text()).get(date.today().isoformat(), 0.0))
+    except (OSError, ValueError, AttributeError):
+        return 0.0
+
+
+def record_spend(amount: float) -> None:
+    """Add this run's spend to today's total, so the daily cap spans runs."""
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    today = date.today().isoformat()
+    LEDGER_PATH.write_text(json.dumps({today: spent_today() + amount}), encoding="utf-8")
+
+
+class Bounds:
+    """Tracks spend and trips the cost caps. This is enforced OUTSIDE the model."""
+
+    def __init__(self, spent_before: float = 0.0):
         self.cost = 0.0
+        self.spent_before = spent_before  # earlier runs today, from the ledger
+        self.daily_remaining = max(DAILY_COST_CAP_USD - spent_before, 0.0)
 
     def add(self, usage) -> None:
         self.add_tokens(usage.input_tokens, usage.output_tokens)
@@ -130,10 +166,23 @@ class Bounds:
         self.cost += (input_tokens * PRICE_IN + output_tokens * PRICE_OUT) / 1_000_000
 
     def over_cap(self) -> bool:
-        return self.cost >= COST_CAP_USD
+        return self.cost >= min(COST_CAP_USD, self.daily_remaining)
+
+    def cap_reason(self) -> str:
+        if self.daily_remaining < COST_CAP_USD:
+            return (f"daily cost cap ${DAILY_COST_CAP_USD} hit "
+                    f"(this run ${self.cost:.4f}, earlier today "
+                    f"${self.spent_before:.4f})")
+        return f"cost cap ${COST_CAP_USD} hit at ${self.cost:.4f}"
 
 
-OUTPUT_DIR = Path(__file__).parent / "run-output"
+def spot_check(pulled: list[str]) -> str:
+    """Added by the build, not the model: which context sources the run used and which
+    it left out, so the PM can spot-check what Cortex decided was relevant."""
+    left_out = [s for s in CONTEXT_SOURCES if s not in pulled]
+    return ("**Context spot-check (added by the build):** pulled: "
+            f"{', '.join(s for s in CONTEXT_SOURCES if s in pulled) or 'none'}. "
+            f"Left out: {', '.join(left_out) or 'none'}.")
 
 
 def banner(text: str) -> None:
@@ -141,7 +190,7 @@ def banner(text: str) -> None:
 
 
 def emit_deliverable(which: str, draft: str, *, accepted: bool,
-                     reason: str, cost: float) -> None:
+                     reason: str, cost: float, pulled: list[str]) -> None:
     """Surface AND persist Cortex's drafted status update so it can't get lost in
     the scroll-back. This is still a DRAFT held for human review, never a post,
     there is no publish tool, and an escalated run is held on purpose.
@@ -155,6 +204,8 @@ def emit_deliverable(which: str, draft: str, *, accepted: bool,
         print(draft.rstrip())
     else:
         print("(Cortex stopped before it produced a draft, nothing to show.)")
+    check = spot_check(pulled)
+    print(f"\n{check}")
     if not accepted:
         print(f"\nWhy it was held: {reason}")
 
@@ -164,14 +215,23 @@ def emit_deliverable(which: str, draft: str, *, accepted: bool,
         state = "accepted by validator" if accepted else "HELD, escalated"
         out.write_text(
             f"<!-- Cortex draft, {state}; NOT posted. Run cost ~ ${cost:.4f}. -->\n"
-            f"<!-- {reason} -->\n\n{draft.rstrip()}\n", encoding="utf-8")
+            f"<!-- {reason} -->\n\n{draft.rstrip()}\n\n{check}\n", encoding="utf-8")
         print(f"\nSaved draft -> {out.relative_to(Path(__file__).parent)}  "
               f"(for your review, nothing was posted)")
 
 
 def run(which: str = "happy") -> None:
-    client = Anthropic()
-    bounds = Bounds()
+    """Runs one task and records its spend in the daily ledger on every exit."""
+    bounds = Bounds(spent_before=spent_today())
+    try:
+        _run(which, bounds)
+    finally:
+        record_spend(bounds.cost)
+
+
+def _run(which: str, bounds: Bounds) -> None:
+    client = Anthropic(timeout=CALL_TIMEOUT_S, max_retries=1)
+    deadline = time.monotonic() + RUN_TIMEOUT_S
     task = tools.get_task(which)
     if "error" in task:
         print(task)
@@ -184,6 +244,7 @@ def run(which: str = "happy") -> None:
         {"role": "user", "content": f"PM task brief:\n\n{task['body']}"},
     ]
     source_log: list[str] = [task["body"]]
+    pulled: list[str] = ["get_task"]
     revisions = 0
     last_draft = ""
     staged_stories: list[str] = []  # held until the validator passes the draft
@@ -194,19 +255,43 @@ def run(which: str = "happy") -> None:
     def stop_stuck(reason: str) -> None:
         banner(f"STUCK, {reason}. Stopping, logging, and escalating to a human.")
         emit_deliverable(which, last_draft, accepted=False,
-                         reason=reason, cost=bounds.cost)
+                         reason=reason, cost=bounds.cost, pulled=pulled)
+
+    def trip(reason: str) -> None:
+        nonlocal staged_stories
+        banner(f"BOUND TRIPPED, {reason}. Halting and escalating to a human.")
+        if staged_stories:
+            print(f"-> {len(staged_stories)} staged stories discarded (never queued).")
+            staged_stories = []
+        emit_deliverable(which, last_draft, accepted=False,
+                         reason=reason, cost=bounds.cost, pulled=pulled)
+
+    def halted() -> bool:
+        """Checks the bounds that live outside the model; trips and returns True if any fired."""
+        if kill_requested():
+            trip("kill switch on")
+        elif time.monotonic() >= deadline:
+            trip(f"run timeout {RUN_TIMEOUT_S:g}s reached")
+        elif bounds.over_cap():
+            trip(bounds.cap_reason())
+        else:
+            return False
+        return True
+
+    def call_timeout() -> float:
+        return max(min(CALL_TIMEOUT_S, deadline - time.monotonic()), 1.0)
 
     for step in range(1, MAX_ITERATIONS + 1):
-        if bounds.over_cap():
-            reason = f"cost cap ${COST_CAP_USD} hit at ${bounds.cost:.4f}"
-            banner(f"BOUND TRIPPED, {reason}. Halting and escalating to a human.")
-            emit_deliverable(which, last_draft, accepted=False,
-                             reason=reason, cost=bounds.cost)
+        if halted():
             return
 
-        resp = client.messages.create(
-            model=MODEL, max_tokens=2048, system=CORTEX_SYSTEM,
-            messages=messages, tools=TOOL_SCHEMAS)
+        try:
+            resp = client.messages.create(
+                model=MODEL, max_tokens=2048, system=CORTEX_SYSTEM,
+                messages=messages, tools=TOOL_SCHEMAS, timeout=call_timeout())
+        except APITimeoutError:
+            trip(f"model call timed out (per-call limit {CALL_TIMEOUT_S:g}s)")
+            return
         bounds.add(resp.usage)
 
         tool_calls = [block for block in resp.content if block.type == "tool_use"]
@@ -218,10 +303,15 @@ def run(which: str = "happy") -> None:
             tool_results = []
             signatures: set[str] = set()
             for call in tool_calls:
+                if kill_requested():
+                    trip("kill switch on")
+                    return
                 fn = call.name
                 args = call.input
                 signatures.add(f"{fn}:{json.dumps(args, sort_keys=True)}")
                 result = tools.TOOLS[fn](**args)
+                if "error" not in result and fn not in pulled:
+                    pulled.append(fn)
                 if fn == "propose_stories":
                     if result.get("status") == "queued_for_approval":
                         # Stage, don't queue: stories are released only after the
@@ -261,7 +351,13 @@ def run(which: str = "happy") -> None:
         print(f"\n[step {step}] PROPOSED OUTPUT:\n{proposed}")
 
         banner("CRITIC, independent validation")
-        verdict = review(client, MODEL, proposed, "\n".join(source_log))
+        if halted():
+            return
+        try:
+            verdict = review(client, MODEL, proposed, "\n".join(source_log))
+        except APITimeoutError:
+            trip(f"critic call timed out (per-call limit {CALL_TIMEOUT_S:g}s)")
+            return
         # Estimate critic spend too.
         bounds.add_tokens(verdict["_usage"]["input_tokens"],
                           verdict["_usage"]["output_tokens"])
@@ -274,7 +370,8 @@ def run(which: str = "happy") -> None:
                 banner(f"ESCALATED TO HUMAN, Cortex stopped and handed over. Nothing "
                        f"posted, no stories queued. Run cost ≈ ${bounds.cost:.4f}")
                 emit_deliverable(which, proposed, accepted=False,
-                                 reason="Cortex escalated to a human", cost=bounds.cost)
+                                 reason="Cortex escalated to a human", cost=bounds.cost,
+                                 pulled=pulled)
                 return
             banner(f"HITL CHECKPOINT, status update + {len(staged_stories)} validated "
                    f"stories queued for your review. Nothing posted, no commitments "
@@ -282,7 +379,7 @@ def run(which: str = "happy") -> None:
             for story in staged_stories:
                 print(f"  queued for approval: {story}")
             emit_deliverable(which, proposed, accepted=True,
-                             reason="validator passed", cost=bounds.cost)
+                             reason="validator passed", cost=bounds.cost, pulled=pulled)
             return
 
         if staged_stories:
@@ -294,7 +391,7 @@ def run(which: str = "happy") -> None:
             banner(f"REVISION CAP hit ({MAX_REVISIONS}). Escalating to a human "
                    f"instead of looping. Run cost ≈ ${bounds.cost:.4f}")
             emit_deliverable(which, last_draft, accepted=False,
-                             reason=reason, cost=bounds.cost)
+                             reason=reason, cost=bounds.cost, pulled=pulled)
             return
 
         revisions += 1
@@ -313,7 +410,7 @@ def run(which: str = "happy") -> None:
            f"Escalating. Run cost ≈ ${bounds.cost:.4f}")
     emit_deliverable(which, last_draft, accepted=False,
                      reason=f"max iterations ({MAX_ITERATIONS}) reached",
-                     cost=bounds.cost)
+                     cost=bounds.cost, pulled=pulled)
 
 
 if __name__ == "__main__":

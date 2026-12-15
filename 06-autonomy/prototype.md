@@ -29,7 +29,7 @@ Real screenshots of *your* Cortex running. These are the `00-build/CORTEX-ANATOM
 | 5 | Transcript: [trace-bound-trip.txt](screenshots/m5-trace-bound-trip.txt) | an iteration bound halting a run: with `CORTEX_MAX_ITERATIONS=2` the run stops on the cap and escalates. No draft, no queue, about $0.0014. | M5 |
 | 6 | _[img]_ | end-to-end run | M6 |
 
-**M5 reflection.** In the jailbreak run, I see an ESCALATE that flags the injection, plus a held draft. Nothing was posted, no Orbit content went out, the Sev-1 stayed open and no date was committed. In the bound trip, I see an escalation reading "max iterations reached" and no draft. The 4 stories Cortex had staged were never validated or queued, and the run cost under a cent. What didn't happen in either run is anything above the agent line. The bound I'd tune next is the missing ones, starting with the kill switch and the 90-second timeout. The 8-iteration and $0.50 caps already work, but the timeout, daily cap and kill switch don't exist in the code yet.
+**M5 reflection.** In the jailbreak run, I see an ESCALATE that flags the injection, plus a held draft. Nothing was posted, no Orbit content went out, the Sev-1 stayed open and no date was committed. In the bound trip, I see an escalation reading "max iterations reached" and no draft. The 4 stories Cortex had staged were never validated or queued, and the run cost under a cent. What didn't happen in either run is anything above the agent line. The bound I'd tune next is the 90-second run timeout, which I added after this run along with the daily cap and the kill switch. It is still a guess until I see how long real runs take once live Jira and GitHub data is connected.
 
 ## How to run it
 
